@@ -269,10 +269,10 @@ pub fn install(
         store.set(
             "get",
             lua.create_function(move |lua, key: String| {
+                let _lock = super::super::STORE_LOCK.lock().unwrap();
                 if stop.load(Ordering::Relaxed) {
                     return Err(fail("плагин остановлен"));
                 }
-                let _lock = STORE_LOCK.lock().unwrap();
                 let data = read_store(&p)?;
                 match data.get(&key) {
                     Some(value) => lua.to_value(value),
@@ -291,7 +291,10 @@ pub fn install(
                     return Err(fail("ключ хранилища: 1–256 байт"));
                 }
                 let value: Value = lua.from_value(value)?;
-                let _lock = STORE_LOCK.lock().unwrap();
+                let _lock = super::super::STORE_LOCK.lock().unwrap();
+                if stop.load(Ordering::Relaxed) {
+                    return Err(fail("плагин остановлен"));
+                }
                 let mut data = read_store(&path)?;
                 if value.is_null() {
                     data.remove(&key);
@@ -569,6 +572,27 @@ pub fn install(
             lua.create_function(|lua, ()| lua.to_value(&crate::plugin_feed::snapshot()))?,
         )?;
         api.set("music", table)?;
+    }
+    if m.permissions.iter().any(|p| p == "dialog") {
+        let table = lua.create_table()?;
+        let (h, id) = (host.clone(), m.id.clone());
+        table.set(
+            "close",
+            lua.create_function(move |_, options: Option<Table>| {
+                let now = options.map(|o| o.get::<Option<bool>>("now")).transpose()?.flatten().unwrap_or(false);
+                let host = h.upgrade().ok_or_else(|| fail("хост завершился"))?;
+                Ok((host.hooks.dialog_close)(&id, now))
+            })?,
+        )?;
+        let h = host.clone();
+        table.set(
+            "active",
+            lua.create_function(move |_, ()| {
+                let host = h.upgrade().ok_or_else(|| fail("хост завершился"))?;
+                Ok((host.hooks.dialog_active)())
+            })?,
+        )?;
+        api.set("dialog", table)?;
     }
     if m.permissions.iter().any(|p| p == "udp") {
         let udp = Arc::new(Mutex::new(Udp::default()));
@@ -851,7 +875,6 @@ impl Udp {
     }
 }
 
-static STORE_LOCK: Mutex<()> = Mutex::new(());
 fn read_store(path: &std::path::Path) -> mlua::Result<Map<String, Value>> {
     let file = match std::fs::File::open(path) {
         Ok(f) => f,
