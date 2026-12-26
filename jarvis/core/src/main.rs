@@ -75,6 +75,7 @@ mod vpn_sub;
 mod vqe_ctl;
 mod wake;
 mod wake_profiles;
+mod watchdog;
 mod training_io;
 mod web;
 mod wifi;
@@ -436,6 +437,16 @@ async fn run(f: Flags, store: settings::Store) {
                     }
                 })
             },
+            dialog_close: {
+                let cell = engine_cell.clone();
+                Box::new(move |plugin, now| {
+                    cell.get().and_then(std::sync::Weak::upgrade).is_some_and(|e| e.close_dialog_by_plugin(plugin, now))
+                })
+            },
+            dialog_active: {
+                let cell = engine_cell.clone();
+                Box::new(move || cell.get().and_then(std::sync::Weak::upgrade).is_some_and(|e| e.dialog_active()))
+            },
             info: Box::new(move || info(&st)),
             ask: {
                 let cell = engine_cell.clone();
@@ -557,8 +568,10 @@ async fn run(f: Flags, store: settings::Store) {
 
         l
     };
-    if leds.music_available() {
+    if leds.music_available() || leds.clock_display_available() {
         tokio::spawn(music_art::follow(music.clone(), store.clone(), host.clone(), proxy.clone(), leds.clone()));
+    }
+    if leds.music_available() {
         // анимации погоды для кольца — заранее, как у штатной прошивки
         tokio::spawn(async {
             tokio::time::sleep(std::time::Duration::from_secs(40)).await;
@@ -579,6 +592,11 @@ async fn run(f: Flags, store: settings::Store) {
         // Пока идёт таймер, дисплей вместо часов показывает отсчёт: ММ:СС, от часа — Ч:ММ.
         let (t, st_clock) = (timers.clone(), store.clone());
         let own_display = leds.display_available() && hardware::station_model().id == "midi";
+        let st_wall = store.clone();
+        leds.set_wall_clock(Box::new(move || {
+            let now = st_wall.now();
+            (now.hour() as u8, now.minute() as u8)
+        }));
         leds.set_clock_source(Box::new(move || {
             let (items, timer_elapsed) = t.display_items();
             if timer_elapsed.is_none() && alice::clock_belongs_to_alice(own_display) {
@@ -699,6 +717,9 @@ async fn run(f: Flags, store: settings::Store) {
                         player_music.wait_released(std::time::Duration::from_millis(1200));
                     })
                     .await;
+                }
+                if req.shorts {
+                    return music.play_youtube_shorts(&host, &req.query, queue).await;
                 }
                 music
                     .play_with_options(
@@ -1012,6 +1033,7 @@ async fn run(f: Flags, store: settings::Store) {
     let app = web::Web::new(store.clone(), host.clone(), proxy, f.data.clone(), engine, timers, bio);
     app.wifi_setup.spawn_boot_watchdog();
     maintenance::spawn(&app);
+    watchdog::spawn(&app);
     #[cfg(target_os = "linux")]
     if matches!(hardware::station_model().id, "mini1" | "mini2") && buttons::mic_switch().is_none() {
         let device = app.clone();
@@ -1110,6 +1132,27 @@ async fn run(f: Flags, store: settings::Store) {
                     app.engine.volume_step_feedback(next, delta);
                 }
             }
+            buttons::ButtonAction::RingScrub { offset, fresh, apply } => {
+                static SCRUB_BASE: std::sync::Mutex<Option<f64>> = std::sync::Mutex::new(None);
+                let mut base = SCRUB_BASE.lock().unwrap();
+                if fresh || base.is_none() {
+                    *base = Some(speakervol::current_fine_level());
+                }
+                let level = (base.unwrap() + offset).clamp(0.0, 10.0);
+                drop(base);
+                // Квантуем в целые проценты: дрожание сенсора кольца не качает шкалу.
+                let level = ((level * 10.0).round() / 10.0).clamp(0.0, 10.0);
+                if apply {
+                    // Палец ведёт громкость: уровень следует за пальцем без задержки.
+                    if let Err(e) = speakervol::set_volume_level_fine(level) {
+                        log::info!("громкость: {e}");
+                    }
+                }
+                app.engine.leds.volume_scrub(level);
+            }
+            buttons::ButtonAction::RingScrubEnd => {
+                app.engine.leds.volume_scrub_end();
+            }
             buttons::ButtonAction::NextTrack | buttons::ButtonAction::PrevTrack => {
                 let forward = act == buttons::ButtonAction::NextTrack;
                 let app = app.clone();
@@ -1154,6 +1197,10 @@ async fn run(f: Flags, store: settings::Store) {
                 let engine = app.engine.clone();
                 let rt = engine.rt.clone();
                 rt.spawn(async move { engine.trigger("двойное касание", 1.0) });
+            }
+            buttons::ButtonAction::Backlight => {
+                let on = app.engine.leds.toggle_backlight();
+                log::info!("кнопка: задняя подсветка {}", if on { "включена" } else { "выключена" });
             }
             buttons::ButtonAction::BluetoothPair => {
                 let app = app.clone();

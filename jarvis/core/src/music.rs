@@ -30,7 +30,27 @@ pub struct Remote {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cover: Option<String>,
     pub pos: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dur: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_pos: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_dur: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chapter: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chapters: Option<u32>,
     pub status: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlaybackProgress {
+    pub pos: f64,
+    pub dur: f64,
+    pub total_pos: Option<f64>,
+    pub total_dur: Option<f64>,
+    pub chapter: Option<u32>,
+    pub chapters: Option<u32>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -89,6 +109,7 @@ struct RecentLedger {
 
 pub struct Music {
     state: Mutex<Remote>,
+    remote_at: Mutex<Option<Instant>>,
     pub(crate) phone: crate::bluetooth::media::Phone,
     start_lock: tokio::sync::Mutex<()>,
     paused_at: Mutex<Option<Instant>>,
@@ -115,6 +136,7 @@ impl Default for Music {
     fn default() -> Self {
         Self {
             state: Mutex::default(),
+            remote_at: Mutex::default(),
             phone: Default::default(),
             start_lock: tokio::sync::Mutex::new(()),
             paused_at: Mutex::default(),
@@ -438,6 +460,7 @@ impl Music {
             let mut st = self.state.lock().unwrap();
             let was_paused = st.paused && !st.playing;
             *st = next;
+            *self.remote_at.lock().unwrap() = playing.then(Instant::now);
             let mut at = self.paused_at.lock().unwrap();
             if paused {
                 if !was_paused || at.is_none() {
@@ -511,6 +534,71 @@ impl Music {
         } else {
             String::new()
         }
+    }
+
+    pub(crate) fn playing_progress(&self) -> Option<PlaybackProgress> {
+        let state = self.state.lock().unwrap();
+        if state.playing {
+            let dt = self
+                .remote_at
+                .lock()
+                .unwrap()
+                .map_or(0.0, |at| at.elapsed().as_secs_f64().min(5.0));
+            let cur_dur = state
+                .cur
+                .as_object()
+                .and_then(|o| {
+                    o.get("Duration")
+                        .or_else(|| o.get("duration"))
+                        .and_then(Value::as_f64)
+                        .or_else(|| {
+                            o.get("durationMs")
+                                .or_else(|| o.get("duration_ms"))
+                                .and_then(Value::as_f64)
+                                .map(|ms| ms / 1000.0)
+                        })
+                })
+                .filter(|d| d.is_finite() && *d > 0.0)
+                .unwrap_or(0.0);
+            let dur = state
+                .dur
+                .filter(|d| d.is_finite() && *d > 0.0)
+                .unwrap_or(cur_dur);
+            let pos = {
+                let raw = state.pos.max(0.0) + dt;
+                if dur > 0.0 { raw.min(dur) } else { raw }
+            };
+            let total_dur = state.total_dur.filter(|d| d.is_finite() && *d > 0.0);
+            let total_pos = state
+                .total_pos
+                .filter(|p| p.is_finite() && *p >= 0.0)
+                .map(|p| {
+                    let raw = p + dt;
+                    total_dur.map_or(raw, |td| raw.min(td))
+                });
+            return Some(PlaybackProgress {
+                pos,
+                dur,
+                total_pos,
+                total_dur,
+                chapter: state.chapter.filter(|&c| c > 0),
+                chapters: state.chapters.filter(|&c| c > 0),
+            });
+        }
+        drop(state);
+        let alice = self.alice.lock().unwrap();
+        if alice.playing() {
+            let (pos, dur) = alice.progress();
+            return Some(PlaybackProgress {
+                pos,
+                dur,
+                total_pos: None,
+                total_dur: None,
+                chapter: None,
+                chapters: None,
+            });
+        }
+        None
     }
 
     pub fn cancel_voice_resume(&self) {
@@ -1517,6 +1605,38 @@ impl Music {
         .await
     }
 
+    pub async fn play_youtube_shorts(&self, host: &Host, query: &str, queue: bool) -> String {
+        if query.contains("/shorts/")
+            && parse_alarm_stream_url(query).is_ok_and(|target| target.provider_id == "youtube")
+        {
+            return self.play_with_source(host, query, Some("youtube"), queue).await;
+        }
+        let results = match self
+            .call_provider(host, "youtube", "search", json!({"query": query, "type": "shorts"}))
+            .await
+        {
+            Ok(results) => results,
+            Err(err) => return format!("Не получилось найти YouTube Shorts: {err}"),
+        };
+        let shorts = youtube_short_selection(&results);
+        let Some(first) = shorts.first() else {
+            return "По этому запросу не нашёл YouTube Shorts.".into();
+        };
+        let (op, args) = if queue {
+            ("enqueue", json!({"id": first["ID"], "title": first["Title"], "author": first["Author"]}))
+        } else {
+            ("play_id", json!({"shorts": shorts, "query": query, "continuation": results["continuation"]}))
+        };
+        match self.call_provider(host, "youtube", op, args).await {
+            Ok(track) if queue => format!("В очереди: {}.", title(&track)),
+            Ok(track) => format!("Включил с YouTube: {}.", title(&track)),
+            Err(err) if !queue && err == "Неверный ID видео YouTube" => {
+                "Обновите YouTube-плагин для запуска подборок Shorts.".into()
+            }
+            Err(err) => format!("Не получилось: {err}"),
+        }
+    }
+
     pub async fn play_with_options(
         &self,
         host: &Host,
@@ -2478,6 +2598,21 @@ pub struct AlarmStreamTarget {
     pub op: &'static str,
     pub args: Value,
     pub canonical_url: String,
+}
+
+fn youtube_short_selection(results: &Value) -> Vec<Value> {
+    let mut ids = HashSet::new();
+    results["items"].as_array().into_iter().flatten().filter_map(|item| {
+        let id = item["ID"].as_str()?;
+        if item["is_short"] != true || !valid_yt_id(id) || !ids.insert(id) {
+            return None;
+        }
+        Some(json!({
+            "ID": id,
+            "Title": item["Title"].as_str().unwrap_or_default(),
+            "Author": item["Author"].as_str().unwrap_or_default(),
+        }))
+    }).take(100).collect()
 }
 
 fn valid_yt_id(id: &str) -> bool {
@@ -4117,6 +4252,23 @@ mod tests {
     }
 
     #[test]
+    fn youtube_shorts_selection_keeps_only_distinct_shorts_in_search_order() {
+        let items = json!({"items": [
+            {"ID": "not_a_short"},
+            {"ID": "invalid", "is_short": true},
+            {"ID": "valid_short", "Title": "Первый", "is_short": true},
+            {"ID": "valid_short", "is_short": true},
+            {"ID": "other_short", "is_short": true}
+        ]});
+        let tracks = youtube_short_selection(&items);
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0]["ID"], "valid_short");
+        assert_eq!(tracks[0]["Title"], "Первый");
+        assert_eq!(tracks[1]["ID"], "other_short");
+        assert!(youtube_short_selection(&json!({"items": []})).is_empty());
+    }
+
+    #[test]
     fn parse_alarm_stream_url_supports_youtube_and_yandex_links() {
         let yt_short = parse_alarm_stream_url("https://youtu.be/dQw4w9WgXcQ?t=43").unwrap();
         assert_eq!(yt_short.provider_id, "youtube");
@@ -4365,5 +4517,43 @@ mod tests {
             "cur": {"ID": "trk-2", "Title": "Two"}
         }));
         assert!(m.voice_pause.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn playing_progress_reads_remote_book_fields_and_falls_back_to_track_duration() {
+        let m = Music::default();
+        assert!(m.playing_progress().is_none());
+
+        // Обычный плагин без dur/total_*/chapter: длительность берётся из cur.Duration.
+        m.set_remote(Remote {
+            playing: true,
+            active: true,
+            cur: json!({"ID": "t1", "Title": "Track", "Duration": 210}),
+            pos: 45.0,
+            ..Default::default()
+        });
+        let p = m.playing_progress().unwrap();
+        assert!((p.pos - 45.0).abs() < 1.0);
+        assert_eq!(p.dur, 210.0);
+        assert!(p.total_pos.is_none() && p.total_dur.is_none() && p.chapter.is_none() && p.chapters.is_none());
+
+        // Плагин аудиокниг передаёт общий прогресс и номер главы.
+        m.event_from("knigavuhe", "music.state", json!({
+            "playing": true,
+            "active": true,
+            "cur": {"ID": "book:5230:2", "Title": "Глава 2"},
+            "pos": 75.0,
+            "dur": 300.0,
+            "total_pos": 3660.0,
+            "total_dur": 36000.0,
+            "chapter": 2,
+            "chapters": 16
+        }));
+        let b = m.playing_progress().unwrap();
+        assert_eq!(b.dur, 300.0);
+        assert!(b.total_pos.unwrap() >= 3660.0);
+        assert_eq!(b.total_dur, Some(36000.0));
+        assert_eq!(b.chapter, Some(2));
+        assert_eq!(b.chapters, Some(16));
     }
 }

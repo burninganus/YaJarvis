@@ -87,6 +87,7 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         "alarm_button_only",
         "alarm_repeat",
         "maintenance",
+        "watchdog",
         "music_source",
         "offline_home_commands",
         "bio_enabled",
@@ -212,8 +213,13 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
             }
             if let Some(value) = obj.get("music_display") {
                 let value: crate::settings::MusicDisplayStyle = serde_json::from_value(value.clone())
-                    .map_err(|_| invalid("Неизвестный эквалайзер дисплея"))?;
+                    .map_err(|_| invalid("Неизвестный режим дисплея"))?;
                 out[k]["music_display"] = json!(value);
+                updated = true;
+            }
+            if let Some(value) = obj.get("music_display_chapter") {
+                let value = value.as_bool().ok_or_else(|| invalid("music_display_chapter: нужен true или false"))?;
+                out[k]["music_display_chapter"] = value.into();
                 updated = true;
             }
             if !updated {

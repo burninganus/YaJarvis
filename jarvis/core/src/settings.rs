@@ -97,7 +97,7 @@ fn default_music_color() -> String { "#8d5cff".into() }
 
 fn default_music_brightness() -> i64 { 100 }
 
-/// Эквалайзер на дисплее часов Миди, пока играет музыка.
+/// Что показывает дисплей часов во время воспроизведения музыки или аудиокниг.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MusicDisplayStyle {
@@ -109,8 +109,22 @@ pub enum MusicDisplayStyle {
     Title,
     /// Глаза или человечек реагируют на ритм музыки.
     Eyes,
+    /// Прошло с начала текущего трека или главы (`ММ:СС`, от часа — `Ч:ММ`).
+    Elapsed,
+    /// Осталось до конца текущего трека или главы (`ММ:СС`, от часа — `Ч:ММ`).
+    Remaining,
+    /// Прошло с начала книги (если источник передаёт общий прогресс, иначе как `Elapsed`).
+    TotalElapsed,
+    /// Осталось до конца книги (если источник передаёт общий прогресс, иначе как `Remaining`).
+    TotalRemaining,
     /// Выключен — дисплей показывает часы.
     Off,
+}
+
+impl MusicDisplayStyle {
+    pub fn is_progress(self) -> bool {
+        matches!(self, Self::Elapsed | Self::Remaining | Self::TotalElapsed | Self::TotalRemaining)
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -132,6 +146,9 @@ pub struct LedSettings {
     #[serde(default = "default_music_brightness")]
     pub music_brightness: i64,
     pub music_display: MusicDisplayStyle,
+    /// Чередовать время с номером главы (напр. `2-16` / `2/16`), когда источник передаёт главы.
+    #[serde(default = "default_true")]
+    pub music_display_chapter: bool,
     #[serde(default)]
     pub alice_preset: AliceSpectrum,
     /// Глазки на дисплее Миди, пока Джарвис слушает, думает и говорит.
@@ -176,6 +193,7 @@ pub fn default_led() -> LedSettings {
         music_color: default_music_color(),
         music_brightness: default_music_brightness(),
         music_display: MusicDisplayStyle::default(),
+        music_display_chapter: true,
         alice_preset: AliceSpectrum::default(),
         eyes: true,
         eye_style: default_eye_style(),
@@ -321,6 +339,9 @@ pub struct Profile {
 
 pub const BACKEND_MODELS: &[&str] = &["gpt-6-luna", "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-astra", "gpt-5.6-luna"];
 pub const ELEVEN_DEFAULT_MODEL: &str = "eleven_flash_v2_5";
+pub const GEMINI_STT_DEFAULT_MODEL: &str = "gemini-3.5-transcribe";
+pub const GEMINI_TTS_DEFAULT_MODEL: &str = "gemini-3.1-flash-tts-preview";
+pub const GEMINI_TTS_DEFAULT_VOICE: &str = "Kore";
 
 impl Profile {
     pub fn normalize_wake_words(&mut self) -> bool {
@@ -456,10 +477,14 @@ impl Profile {
                 }
             }
         }
+        if self.stt_model.is_empty() && self.effective_stt_engine() == "gemini" {
+            self.stt_model = GEMINI_STT_DEFAULT_MODEL.into();
+        }
         if self.tts_model.is_empty() {
             self.tts_model = match self.effective_tts_engine() {
                 "elevenlabs" => ELEVEN_DEFAULT_MODEL.into(),
                 "openai" => "gpt-4o-mini-tts".into(),
+                "gemini" => GEMINI_TTS_DEFAULT_MODEL.into(),
                 _ => String::new(),
             };
         }
@@ -630,8 +655,15 @@ pub fn batch_stt_model<'a>(engine: &str, configured: &'a str) -> &'a str {
     if engine == "elevenlabs" && (m.is_empty() || m.contains("realtime") || m.ends_with("_live")) {
         return "scribe_v2";
     }
+    if engine == "gemini" && (m.is_empty() || m.contains("live")) {
+        return GEMINI_STT_DEFAULT_MODEL;
+    }
     if m.is_empty() {
-        return if engine == "openai" { "gpt-4o-mini-transcribe" } else { "" };
+        return match engine {
+            "openai" => "gpt-4o-mini-transcribe",
+            "gemini" => GEMINI_STT_DEFAULT_MODEL,
+            _ => "",
+        };
     }
     m
 }
@@ -793,6 +825,9 @@ pub struct Settings {
     /// Ночное обслуживание: копия настроек на колонке, самопроверка, подъём упавших плагинов.
     #[serde(default)]
     pub maintenance: bool,
+    /// Сторож: перезапускает jarvisd, если пропал микрофон или зависла панель. Выключен, пока хозяин не включит.
+    #[serde(default)]
+    pub watchdog: bool,
     /// Основной источник музыки: id музыкального плагина или `"alice"` (Яндекс Музыка через Алису). Пусто — автоматически.
     #[serde(default)]
     pub music_source: String,
@@ -943,6 +978,7 @@ impl Default for Settings {
             alarm_button_only: false,
             alarm_repeat: false,
             maintenance: false,
+            watchdog: false,
             music_source: String::new(),
             alarm_stream_url: String::new(),
             offline_home_commands: false,
@@ -1960,6 +1996,20 @@ mod tests {
         s.music_source.clear();
         assert!(s.alice_music_enabled());
     }
+
+    #[test]
+    fn classic_gemini_defaults_fill_stt_and_tts_models() {
+        let mut s: Settings = serde_json::from_str(
+            r#"{"profiles":[{"id":"g","mode":"classic","engine":"classic","stt_engine":"gemini","llm_engine":"gemini","tts_engine":"gemini"}]}"#,
+        )
+        .unwrap();
+        migrate(&mut s);
+        let p = &s.profiles[0];
+        assert_eq!(p.effective_stt_engine(), "gemini");
+        assert_eq!(p.effective_tts_engine(), "gemini");
+        assert_eq!(p.stt_model, GEMINI_STT_DEFAULT_MODEL);
+        assert_eq!(p.tts_model, GEMINI_TTS_DEFAULT_MODEL);
+    }
 }
 
 #[cfg(test)]
@@ -1973,5 +2023,8 @@ mod stt_model_tests {
         assert_eq!(m("elevenlabs", "scribe_v3"), "scribe_v3");
         assert_eq!(m("openai", ""), "gpt-4o-mini-transcribe");
         assert_eq!(m("openai", " whisper-1 "), "whisper-1");
+        assert_eq!(m("gemini", ""), "gemini-3.5-transcribe");
+        assert_eq!(m("gemini", "gemini-3.5-transcribe-live"), "gemini-3.5-transcribe");
+        assert_eq!(m("gemini", " gemini-transcribe-1 "), "gemini-transcribe-1");
     }
 }
