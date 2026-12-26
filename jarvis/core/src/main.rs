@@ -83,9 +83,12 @@ mod wifi_ap;
 use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc};
 
-pub const DEFAULT_REPO: &str = match option_env!("JARVIS_REPO") {
+// Keep official plugin identity and downloads with the upstream publisher.
+// Only the core updater and the optional installation counter follow the fork.
+pub const DEFAULT_REPO: &str = "newfpv/YaJarvis";
+pub const CORE_REPO: &str = match option_env!("JARVIS_REPO") {
     Some(r) => r,
-    None => "newfpv/YaJarvis",
+    None => DEFAULT_REPO,
 };
 
 pub fn version() -> &'static str {

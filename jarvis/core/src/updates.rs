@@ -148,7 +148,7 @@ impl Updater {
     pub fn repo(&self) -> String {
         self.store.with(|s| {
             if s.update_repo.is_empty() {
-                crate::DEFAULT_REPO.to_owned()
+                crate::CORE_REPO.to_owned()
             } else {
                 s.update_repo.clone()
             }
@@ -984,5 +984,18 @@ mod tests {
         let single = "Длинная строка без переносов";
         let cut_single = trim_release_notes(single, 14);
         assert_eq!(cut_single, "Длинная строка…");
+    }
+}
+
+#[cfg(test)]
+mod fork_tests {
+    #[test]
+    fn numeric_revisions_are_ordered_without_changing_plugin_ownership() {
+        assert!(crate::plugins::newer("0.11.5.1", "0.11.5"));
+        assert!(crate::plugins::newer("0.11.5.10", "0.11.5.9"));
+        assert!(crate::plugins::newer("0.11.6", "0.11.5.99"));
+        assert!(!crate::plugins::newer("0.11.5.1", "0.11.5.2"));
+        assert_eq!(crate::plugins::catalog::official_source("weather"), "newfpv/yajarvis-plugin-weather");
+        assert_eq!(crate::CORE_REPO, option_env!("JARVIS_REPO").unwrap_or(crate::DEFAULT_REPO));
     }
 }

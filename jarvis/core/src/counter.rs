@@ -162,7 +162,7 @@ pub async fn run(store: Store, data_dir: PathBuf) {
             if !s.update_repo.is_empty() && crate::plugins::catalog::valid_repo(&s.update_repo) {
                 s.update_repo.clone()
             } else {
-                crate::DEFAULT_REPO.to_owned()
+                crate::CORE_REPO.to_owned()
             }
         });
         let base_url = format!("https://github.com/{repo}/releases/download/stats");

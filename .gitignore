@@ -37,3 +37,13 @@ testdata/private/
 
 # Rust
 jarvis/target/
+
+# Private station backups and test captures
+chatgpt-chat*.json*
+plugins.private.json
+jarvisd.prev.log
+voice-samples/
+*.pcap
+*.pcapng
+*.flac
+*.opus
